@@ -225,6 +225,8 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 .venv/bin/pytest
 ```
 
+برای سنجش خروجی مدل‌های گفتار به متن، [راهنمای ارزیابی ASR](asr-evaluation.md) را ببینید.
+
 ## استقرار روی VPS
 
 ```bash

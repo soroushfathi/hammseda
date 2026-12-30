@@ -67,6 +67,47 @@ This keeps comparisons stable across row order, file encoding with or without
 a UTF-8 BOM, and JSON formatting changes. The report version tracks schema
 compatibility. Increment the scorer version when metric semantics change.
 
+## Compare decisions with human QC
+
+Export labels from the installation that contains the reviewed recordings.
+Make the ASR JSONL `id` the recording ID used by the QC export. Use the
+stored `recordings.prompt_text` as the reference for reading quality. It is
+the prompt shown at recording time. Supply the ASR transcript as
+`prediction` and keep the prompt text out of the model's input.
+
+```sh
+docker compose exec -T app python -m app.qc_admin export > var/qc-reading.jsonl
+python scripts/evaluate_asr.py --input var/readings.jsonl --output var/asr-readings.json --per-clip
+python scripts/compare_asr_qc.py --report var/asr-readings.json --qc-export var/qc-reading.jsonl --output var/asr-qc.json
+```
+
+The adapter compares two proposed rules. The first accepts clips with
+normalized word accuracy of at least `0.8`. The second also requires
+English-term recall of at least `1.0` when the prompt contains English
+terms. Set `--min-word-accuracy` and `--min-english-recall` to try
+different inclusive cutoffs. Clips with zero normalized reference or
+prediction words go to review. Here, word accuracy is one minus WER.
+
+The output includes coverage for both sides of the join and the counts for
+all five QC labels. Agreement counts and rates use the matched clips with
+a final `yes` or `no` label. The remaining labels each have their own
+accept and review counts. The QC export covers approved and pending
+recordings outside reviewer training. Interpret the agreement rates in the
+context of that sample. The agreement section reports:
+
+* **Auto-accept rate on decided clips.** Accepted clips divided by all
+  matched clips with a `yes` or `no` label.
+* **Incorrect share of auto-accepted clips.** Accepted clips with a `no`
+  label divided by accepted clips with a final label.
+* **Share of incorrect clips auto-accepted.** Accepted clips with a `no`
+  label divided by all matched `no` clips.
+
+Rates with zero denominators are `null`. Add the adapter's `--per-clip`
+flag to include recording IDs and individual decisions in the output.
+The adapter runs from local files and writes a JSON report. Use the
+[QC workflow](qc.md) to understand the sampling and review decisions behind
+the labels.
+
 ## How scoring works
 
 * **Normalization.** Apply Unicode NFC, lowercase text, fold Arabic yeh and

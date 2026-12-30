@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.evaluate_asr import evaluate, read_aliases, words
+from scripts.evaluate_asr import compare_reports, evaluate, evaluation_report, read_aliases, words
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "evaluate_asr.py"
 
@@ -44,6 +44,36 @@ def test_english_suffix_is_part_of_word_but_not_part_of_term():
     report = evaluate([("one", "API‌ها", "API")])
     assert report["wer"] == 1
     assert report["english_terms"]["recall"] == 1
+
+
+def test_spacing_changes_word_boundaries_without_changing_cer():
+    # Keep the canonical output auditable when the two metrics disagree.
+    report = evaluate([("one", "این API‌ها را می‌فرستم", "این API ها را می فرستم")])
+    assert report["wer"] == 1
+    assert report["cer"] == 0
+    assert report["english_terms"]["recall"] == 1
+
+
+@pytest.mark.parametrize(("reference", "prediction", "precision", "recall"), [
+    ("pull request ثبت شد", "pull command ثبت شد", 0.5, 0.5),
+    ("این pipeline‌مون هر روز کار می‌کند", "این هر روز کار می‌کند", None, 0),
+    ("همه چیز آماده است", "همه چیز API آماده است", 0, None),
+    ("API و SDK آماده‌اند", "SDK و API آماده‌اند", 0.5, 0.5),
+])
+def test_english_token_retention(reference, prediction, precision, recall):
+    report = evaluate([("one", reference, prediction)])
+    assert report["english_terms"]["precision"] == precision
+    assert report["english_terms"]["recall"] == recall
+
+
+def test_aliases_apply_to_whole_aligned_words():
+    report = evaluate(
+        [("one", "pipeline‌مون آماده است", "پایپ‌لاین‌مون آماده است")],
+        {"پایپلاین": "pipeline"},
+    )
+    assert report["word_errors"]["substitutions"] == 1
+    assert report["english_terms"]["recall"] == 0
+    assert report["candidate_transliteration_substitutions"] == 0
 
 
 def test_empty_reference_counts_insertions_and_undefined_denominators():
@@ -85,6 +115,9 @@ def test_cli_writes_report_and_preserves_input(tmp_path):
     report = json.loads(output.read_text(encoding="utf-8"))
     assert report["wer"] == 0.5
     assert report["per_clip"][0]["id"] == "run-1"
+    assert report["report_type"] == "evaluation"
+    assert report["report_version"] == 1
+    assert report["scorer"]["normalization"] == "hammseda-v1"
     result = subprocess.run(
         [sys.executable, SCRIPT, "--input", source, "--output", source], capture_output=True,
     )
@@ -111,3 +144,81 @@ def test_cli_rejects_bad_input_without_replacing_report(tmp_path, content, error
     assert result.returncode == 2
     assert error in result.stderr
     assert output.read_text(encoding="utf-8") == "previous report"
+
+
+def run_report(clips, *, aliases=None, per_clip=False):
+    return evaluation_report(clips, aliases, per_clip, None, None)
+
+
+def test_fingerprints_are_order_independent_and_distinguish_each_input_component():
+    clips = [("a", "API", "API"), ("b", "سلام", "سالم")]
+    original = run_report(clips)["input"]
+    assert run_report(list(reversed(clips)))["input"] == original
+    prediction_changed = run_report([("a", "API", "SDK"), clips[1]])["input"]
+    assert prediction_changed["sha256"] != original["sha256"]
+    assert prediction_changed["references_sha256"] == original["references_sha256"]
+    reference_changed = run_report([("a", "API.", "API"), clips[1]])["input"]
+    assert reference_changed["references_sha256"] != original["references_sha256"]
+    assert reference_changed["clip_ids_sha256"] == original["clip_ids_sha256"]
+
+
+def test_comparison_rejects_different_clip_ids_despite_equal_clip_counts():
+    baseline = run_report([("one", "API", "API")], per_clip=True)
+    candidate = run_report([("two", "API", "")], per_clip=True)
+    with pytest.raises(ValueError, match="missing from candidate: 1 .*one.*missing from baseline: 1 .*two"):
+        compare_reports(baseline, candidate)
+    del candidate["per_clip"]
+    with pytest.raises(ValueError, match="use --per-clip"):
+        compare_reports(baseline, candidate)
+
+
+def test_comparison_rejects_changed_reference_even_if_normalization_matches():
+    baseline = run_report([("one", "API", "API")])
+    candidate = run_report([("one", "API.", "API")])
+    assert baseline["wer"] == candidate["wer"]
+    with pytest.raises(ValueError, match="reference text differs"):
+        compare_reports(baseline, candidate)
+
+
+def test_comparison_rejects_incompatible_report_versions_and_scorer_policies():
+    clips = [("one", "pipeline", "پایپ‌لاین")]
+    baseline = run_report(clips)
+    with pytest.raises(ValueError, match="versioned evaluation report"):
+        compare_reports(baseline, evaluate(clips))
+    with pytest.raises(ValueError, match="unsupported evaluation report version"):
+        compare_reports(baseline, {**baseline, "report_version": 2})
+    with pytest.raises(ValueError, match="scorer policies differ"):
+        compare_reports(baseline, run_report(clips, aliases={"پایپلاین": "pipeline"}))
+
+
+def test_cli_compares_scored_runs_with_reordered_rows_and_empty_predictions(tmp_path):
+    reference = {"id": "one", "reference": "سلام API"}
+    shared = {"id": "two", "reference": "سلام", "prediction": "سلام"}
+    settings = tmp_path / "decoding.json"
+    settings.write_text('{"beam_size":5}', encoding="utf-8")
+    for label, rows in (
+        ("baseline", [{**reference, "prediction": ""}, shared]),
+        ("candidate", [shared, {**reference, "prediction": "سلام API"}]),
+    ):
+        source = tmp_path / f"{label}.jsonl"
+        source.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+        subprocess.run(
+            [sys.executable, SCRIPT, "--input", source, "--model", label,
+             "--decoding-settings", settings, "--output", tmp_path / f"{label}.json"],
+            check=True,
+        )
+    result = subprocess.run(
+        [sys.executable, SCRIPT, "compare", "--baseline", tmp_path / "baseline.json",
+         "--candidate", tmp_path / "candidate.json"],
+        capture_output=True, check=True, text=True,
+    )
+    comparison = json.loads(result.stdout)
+    assert comparison["report_version"] == 1
+    assert comparison["report_type"] == "comparison"
+    assert comparison["clips"] == 2
+    assert comparison["baseline"]["model"] == "baseline"
+    assert comparison["baseline"]["decoding_settings"] == {"beam_size": 5}
+    assert comparison["metrics"]["wer"]["delta"] == pytest.approx(-2 / 3)
+    assert comparison["metrics"]["english_precision"]["delta"] is None
+    assert comparison["metrics"]["english_recall"]["delta"] == 1
+    assert comparison["metrics"]["empty_predictions"] == {"baseline": 1, "candidate": 0, "delta": -1}

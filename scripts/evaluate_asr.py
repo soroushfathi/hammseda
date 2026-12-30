@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
 import re
+import sys
 import unicodedata
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
+
+REPORT_VERSION = 1
+SCORER_VERSION = 1
+NORMALIZATION_POLICY = "hammseda-v1"
 
 PERSIAN_FOLD = str.maketrans(
     "يكى٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹",
@@ -106,6 +113,7 @@ def score(reference: str, prediction: str, aliases: dict[str, str]) -> Counter:
     counts = word_errors(expected, actual, aliases)
     counts.update({
         "clips": 1,
+        "empty_predictions": int(not prediction.strip()),
         "exact_matches": int(expected == actual),
         "reference_words": len(expected),
         "reference_characters": len(expected_characters),
@@ -126,6 +134,7 @@ def summarize(counts: Counter, show_transliterations: bool) -> dict:
     matched = counts["matched_english_terms"]
     report = {
         "clips": counts["clips"],
+        "empty_predictions": counts["empty_predictions"],
         "sentence_accuracy": ratio(counts["exact_matches"], counts["clips"]),
         "word_errors": {
             "substitutions": counts["substitutions"],
@@ -208,27 +217,189 @@ def evaluate(clips: Iterable[tuple[str, str, str]], aliases: dict[str, str] | No
     return report
 
 
+def fingerprint(value: object) -> str:
+    canonical = json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+def evaluation_report(clips: list[tuple[str, str, str]], aliases: dict[str, str] | None,
+                      per_clip: bool, model: str | None, decoding_settings: dict | None) -> dict:
+    scores = evaluate(clips, aliases, per_clip)
+    ordered = sorted(clips)
+    return {
+        "report_version": REPORT_VERSION,
+        "report_type": "evaluation",
+        "scorer": {
+            "version": SCORER_VERSION,
+            "normalization": NORMALIZATION_POLICY,
+            "unicode_version": unicodedata.unidata_version,
+            "aliases_sha256": fingerprint(aliases) if aliases is not None else None,
+        },
+        "input": {
+            "clip_ids_sha256": fingerprint([clip_id for clip_id, _, _ in ordered]),
+            "references_sha256": fingerprint([(clip_id, reference) for clip_id, reference, _ in ordered]),
+            "sha256": fingerprint(ordered),
+        },
+        "model": model,
+        "decoding_settings": decoding_settings,
+        **scores,
+    }
+
+
+def read_object(path: Path) -> dict:
+    try:
+        content = json.loads(path.read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{path}:{error.lineno}: {error.msg}") from error
+    if not isinstance(content, dict):
+        raise ValueError(f"{path}: expected a JSON object")
+    return content
+
+
+def validate_run(report: dict, label: str) -> None:
+    if report.get("report_type") != "evaluation" or type(report.get("report_version")) is not int:
+        raise ValueError(f"{label}: expected a versioned evaluation report")
+    if report["report_version"] != REPORT_VERSION:
+        raise ValueError(f"{label}: unsupported evaluation report version {report['report_version']}")
+    inputs = report.get("input")
+    if not isinstance(inputs, dict) or any(
+        not isinstance(inputs.get(key), str) or not re.fullmatch(r"[a-f0-9]{64}", inputs[key])
+        for key in ("clip_ids_sha256", "references_sha256", "sha256")
+    ):
+        raise ValueError(f"{label}: missing or invalid input fingerprints")
+    if not isinstance(report.get("scorer"), dict) or not {
+        "version", "normalization", "unicode_version", "aliases_sha256",
+    }.issubset(report["scorer"]):
+        raise ValueError(f"{label}: missing scorer information")
+    if type(report.get("clips")) is not int or report["clips"] < 1:
+        raise ValueError(f"{label}: invalid clip count")
+    empty = report.get("empty_predictions")
+    if type(empty) is not int or not 0 <= empty <= report["clips"]:
+        raise ValueError(f"{label}: invalid empty prediction count")
+
+
+def report_clip_ids(report: dict) -> set[str] | None:
+    details = report.get("per_clip")
+    if not isinstance(details, list):
+        return None
+    if any(not isinstance(clip, dict) or not isinstance(clip.get("id"), str) for clip in details):
+        return None
+    ids = {clip["id"] for clip in details}
+    if len(ids) == len(details) == report["clips"] and fingerprint(sorted(ids)) == report["input"]["clip_ids_sha256"]:
+        return ids
+    return None
+
+
+def clip_mismatch(baseline: dict, candidate: dict) -> str:
+    message = f"clip IDs differ (baseline: {baseline['clips']}, candidate: {candidate['clips']})"
+    baseline_ids, candidate_ids = report_clip_ids(baseline), report_clip_ids(candidate)
+    if baseline_ids is None or candidate_ids is None:
+        return message + "; use --per-clip when scoring both runs to list missing clip IDs"
+    for label, missing in (("candidate", baseline_ids - candidate_ids), ("baseline", candidate_ids - baseline_ids)):
+        if missing:
+            examples = ", ".join(ascii(clip_id) for clip_id in sorted(missing)[:5])
+            message += f"; missing from {label}: {len(missing)} ({examples})"
+    return message
+
+
+def comparison_metrics(report: dict, label: str) -> dict:
+    terms = report.get("english_terms")
+    if not isinstance(terms, dict) or not {"precision", "recall", "f1"}.issubset(terms):
+        raise ValueError(f"{label}: missing English-term metrics")
+    if not {"wer", "cer", "sentence_accuracy"}.issubset(report):
+        raise ValueError(f"{label}: missing corpus metrics")
+    metrics = {key: report[key] for key in ("wer", "cer", "sentence_accuracy", "empty_predictions")}
+    metrics.update({f"english_{key}": terms[key] for key in ("precision", "recall", "f1")})
+    for key, value in metrics.items():
+        if value is not None and (
+            type(value) not in (int, float) or (isinstance(value, float) and not math.isfinite(value))
+        ):
+            raise ValueError(f"{label}: invalid {key}")
+    return metrics
+
+
+def compare_reports(baseline: dict, candidate: dict) -> dict:
+    validate_run(baseline, "baseline")
+    validate_run(candidate, "candidate")
+    if (baseline["clips"] != candidate["clips"]
+            or baseline["input"]["clip_ids_sha256"] != candidate["input"]["clip_ids_sha256"]):
+        raise ValueError(clip_mismatch(baseline, candidate))
+    if baseline["input"]["references_sha256"] != candidate["input"]["references_sha256"]:
+        raise ValueError("reference text differs for the same clip IDs")
+    if baseline["scorer"] != candidate["scorer"]:
+        raise ValueError("scorer policies differ; score both runs with the same evaluator and aliases")
+    baseline_metrics = comparison_metrics(baseline, "baseline")
+    candidate_metrics = comparison_metrics(candidate, "candidate")
+    changes = {}
+    for key, before in baseline_metrics.items():
+        after = candidate_metrics[key]
+        changes[key] = {"baseline": before, "candidate": after,
+                        "delta": after - before if before is not None and after is not None else None}
+
+    return {
+        "report_version": REPORT_VERSION,
+        "report_type": "comparison",
+        "clips": baseline["clips"],
+        "references_sha256": baseline["input"]["references_sha256"],
+        "scorer": baseline["scorer"],
+        "baseline": {key: baseline[key] for key in ("model", "decoding_settings", "input") if key in baseline},
+        "candidate": {key: candidate[key] for key in ("model", "decoding_settings", "input") if key in candidate},
+        "metrics": changes,
+    }
+
+
+def check_output(output: Path | None, *sources: Path | None) -> None:
+    if output and any(
+        output.resolve() == source.resolve()
+        or (output.exists() and source.exists() and output.samefile(source))
+        for source in sources if source is not None
+    ):
+        raise ValueError("--output must be a different file from its inputs")
+
+
+def write_report(report: dict, output: Path | None) -> None:
+    content = json.dumps(report, indent=2, allow_nan=False) + "\n"
+    if output:
+        output.write_text(content, encoding="utf-8")
+    else:
+        print(content, end="")
+
+
+def compare_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog=f"{Path(sys.argv[0]).name} compare",
+        description="Compare two reports scored on the same clip IDs and reference text.",
+    )
+    parser.add_argument("--baseline", type=Path, required=True, help="Baseline evaluation report")
+    parser.add_argument("--candidate", type=Path, required=True, help="Candidate evaluation report")
+    parser.add_argument("--output", type=Path, help="Save JSON to this file (default: stdout)")
+    args = parser.parse_args(argv)
+    try:
+        check_output(args.output, args.baseline, args.candidate)
+        write_report(compare_reports(read_object(args.baseline), read_object(args.candidate)), args.output)
+    except (OSError, ValueError) as error:
+        parser.exit(2, f"{parser.prog}: {error}\n")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["compare"]:
+        return compare_main(argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Use compare --help to compare two saved reports.")
     parser.add_argument("--input", type=Path, required=True, help="JSONL with id, reference and prediction")
     parser.add_argument("--output", type=Path, help="Save JSON to this file (default: stdout)")
     parser.add_argument("--aliases", type=Path, help="JSON dictionary of curated transliteration aliases")
     parser.add_argument("--per-clip", action="store_true", help="Include clip IDs and per-clip scores")
+    parser.add_argument("--model", help="Model name or revision to record")
+    parser.add_argument("--decoding-settings", type=Path, help="JSON object of decoding settings to record")
     args = parser.parse_args(argv)
     try:
-        if args.output and any(
-            args.output.resolve() == source.resolve()
-            or (args.output.exists() and source.exists() and args.output.samefile(source))
-            for source in (args.input, args.aliases) if source
-        ):
-            raise ValueError("--output must be a different file from --input and --aliases")
+        check_output(args.output, args.input, args.aliases, args.decoding_settings)
         aliases = read_aliases(args.aliases) if args.aliases else None
-        report = evaluate(read_clips(args.input), aliases, args.per_clip)
-        output = json.dumps(report, indent=2, allow_nan=False) + "\n"
-        if args.output:
-            args.output.write_text(output, encoding="utf-8")
-        else:
-            print(output, end="")
+        decoding_settings = read_object(args.decoding_settings) if args.decoding_settings else None
+        report = evaluation_report(list(read_clips(args.input)), aliases, args.per_clip, args.model, decoding_settings)
+        write_report(report, args.output)
     except (OSError, ValueError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
     return 0

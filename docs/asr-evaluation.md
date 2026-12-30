@@ -29,6 +29,44 @@ families separate from training. For reading-quality evaluation, the displayed
 prompt can serve as the reference if the question is whether it was read as
 written. Model evaluation needs a reference that reflects what was said.
 
+## Compare saved runs
+
+Score each model's JSONL with the same evaluator settings. Add `--model` to
+record a model name or revision. You can also pass `--decoding-settings`
+with a JSON object such as `{"beam_size": 5}`.
+
+```sh
+python scripts/evaluate_asr.py --input baseline.jsonl --output baseline.json --model baseline --per-clip
+python scripts/evaluate_asr.py --input candidate.jsonl --output candidate.json --model candidate --per-clip
+python scripts/evaluate_asr.py compare --baseline baseline.json --candidate candidate.json --output comparison.json
+```
+
+The comparison reports candidate minus baseline for WER, CER, sentence
+accuracy, English-term precision, recall and F1, and empty prediction count.
+For example, a WER delta of `-0.05` is a five-percentage-point reduction.
+A delta is `null` when either run's metric is undefined.
+
+The comparison requires the same clip IDs, exact reference text, and
+scorer settings. Row order is flexible. A missing row causes a clip-set
+error. If both reports include `--per-clip`, the error includes missing
+ID counts and up to five examples per run. An empty or whitespace-only
+prediction remains a scored clip and contributes to `empty_predictions`.
+Regenerate older reports from their JSONL to get comparison metadata.
+
+### Report versions and fingerprints
+
+Evaluation reports retain the corpus metrics at the top level and add
+`report_type`, `report_version`, `scorer`, and `input`. The scorer metadata
+records the scoring version, normalization policy, Unicode database version,
+and fingerprint of the effective alias dictionary when supplied.
+
+The input fingerprints cover the sorted clip IDs, the sorted ID and reference
+pairs, and the sorted ID, reference, and prediction triples. Each fingerprint
+is SHA-256 over compact JSON with ASCII escaping and sorted object keys.
+This keeps comparisons stable across row order, file encoding with or without
+a UTF-8 BOM, and JSON formatting changes. The report version tracks schema
+compatibility. Increment the scorer version when metric semantics change.
+
 ## How scoring works
 
 * **Normalization.** Apply Unicode NFC, lowercase text, fold Arabic yeh and
